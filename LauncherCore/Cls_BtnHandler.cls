@@ -1,0 +1,358 @@
+Option Explicit
+'==========================================================================
+' Cls_BtnHandler.cls  -- 动态按钮事件代理（沙盒隔离热加载 + 无缓存快照执行）
+'--------------------------------------------------------------------------
+' 关键修复（CATIA Automation 官方枚举实证）：
+'   1. CATIA V5 类型库枚举 CatScriptLibraryType 真实定义：
+'        0 = catScriptLibraryTypeDocument
+'        1 = catScriptLibraryTypeDirectory   (普通脚本文件夹)
+'        2 = catScriptLibraryTypeVBAProject  (.catvba 工程文件)
+'        3 = catScriptLibraryTypeVSTAProject
+'      此前 SCRIPT_LIB_VBA 误写为 1，导致 CATIA 把 .catvba 当作普通目录检索，
+'      从而必然抛出 Unknown macro program。现已修正为 2。
+'   2. 使用 Chr$(92) 拼接目录反斜杠，修复 Temp 目录后缺少斜杠的 Bug。
+'==========================================================================
+
+Public WithEvents Btn As MSForms.CommandButton
+Public MacroInfo As Cls_MacroItem
+Public IsDevMode As Boolean
+Public AllMacros As Collection
+Public ImportCache As Collection     ' 窗体级 FileDateTime 缓存（未修改文件 0ms 跳过）
+
+' CATIA Automation 官方枚举：catScriptLibraryTypeVBAProject = 2
+Private Const SCRIPT_LIB_VBA As Long = 2
+
+
+Private Sub Btn_Click()
+    On Error GoTo ErrHandler
+
+    If Me.MacroInfo.IsExternalCatvba Then
+        ' 轨道 1：外部独立 .catvba 稳态包 -> 直接跨工程执行
+        ExecuteCatvbaScript Me.MacroInfo.filePath, Me.MacroInfo.moduleName, Me.MacroInfo.EntryPoint
+    ElseIf Me.IsDevMode Then
+        ' 轨道 2：开发态 -> 沙盒隔离增量热加载 + 落盘快照执行
+        RunInIsolatedSandbox Me.MacroInfo
+    Else
+        ' 轨道 3：发布态 -> 业务模块已固化在自身磁盘 .catvba 中，直接执行
+        ExecuteCatvbaScript Mod_VbaEnv.GetSelfVbaPath(), Me.MacroInfo.moduleName, Me.MacroInfo.EntryPoint
+    End If
+    Exit Sub
+
+ErrHandler:
+    Dim msg As String
+    msg = "执行宏失败：" & vbCrLf & _
+          " 按钮   ：" & Me.MacroInfo.CaptionText & vbCrLf & _
+          " 目标   ：" & Me.MacroInfo.moduleName & "." & Me.MacroInfo.EntryPoint & vbCrLf & _
+          " 错误   ：" & Err.Description & vbCrLf & _
+          " 错误号：" & Err.Number
+    MsgBox msg, vbCritical, "CAT_Macro_Launcher"
+End Sub
+
+
+'==========================================================================
+' 沙盒隔离增量热加载 + 无缓存快照执行
+'==========================================================================
+Private Sub RunInIsolatedSandbox(ByVal entryItem As Cls_MacroItem)
+    Dim sandboxPath As String
+    sandboxPath = Mod_VbaEnv.GetCurrentVbaFolder() & "DevSandbox.catvba"
+
+    ' 1. 锁定已挂载的独立沙盒工程
+    Dim sandboxProj As Object
+    Set sandboxProj = GetMountedSandboxProject(sandboxPath)
+    If sandboxProj Is Nothing Then
+        Err.Raise vbObjectError + 515, "Cls_BtnHandler", _
+                  "未检测到已挂载的沙盒工程：" & vbCrLf & sandboxPath & vbCrLf & vbCrLf & _
+                  "请在 CATIA 中按 Alt+F8 -> 点击 [宏库...] -> [添加现有库]，" & vbCrLf & _
+                  "选择一次该 DevSandbox.catvba（仅需操作一次，CATIA 会永久记住）。"
+    End If
+
+    ' 2. 收集待导入模块（根目录平铺宏仅导自身；子文件夹宏全量导入同目录依赖）
+    Dim clsList As New Collection
+    Dim basList As New Collection
+    Dim thisFolder As String
+    Dim macrosRoot As String
+    thisFolder = entryItem.folderPath
+    macrosRoot = Mod_VbaEnv.GetMacrosRootFolder()
+
+    If StrComp(thisFolder, macrosRoot, vbTextCompare) = 0 Then
+        basList.Add entryItem
+    Else
+        Dim mItem As Cls_MacroItem
+        For Each mItem In Me.AllMacros
+            If Not mItem.IsExternalCatvba And StrComp(mItem.folderPath, thisFolder, vbTextCompare) = 0 Then
+                If Not Mod_VbaEnv.IsKernelModule(mItem.moduleName) Then
+                    If LCase$(mItem.fileExt) = ".cls" Then
+                        clsList.Add mItem
+                    Else
+                        basList.Add mItem
+                    End If
+                End If
+            End If
+        Next mItem
+    End If
+
+    ' 3. 增量导入（严格先 .cls 后 .bas，仅重导修改过的文件）
+    Dim hasChanged As Boolean
+    hasChanged = False
+    If ImportIfModified(sandboxProj, clsList) Then hasChanged = True
+    If ImportIfModified(sandboxProj, basList) Then hasChanged = True
+
+    ' 4. 确认目标模块确实已在沙盒内存组件列表中
+    If Not HasComponent(sandboxProj, entryItem.moduleName) Then
+        Err.Raise vbObjectError + 522, "Cls_BtnHandler", _
+                  "模块 [" & entryItem.moduleName & "] 未能导入沙盒工程。" & vbCrLf & _
+                  "请检查文件头部 Attribute VB_Name 是否与文件名一致：" & entryItem.filePath
+    End If
+
+    ' 5. 若有文件变更或工程未保存，强制落盘保存 DevSandbox.catvba
+    If hasChanged Or Not sandboxProj.Saved Then
+        SaveSandboxProject sandboxProj, sandboxPath
+    End If
+
+    ' 6. 生成全新路径的瞬态执行快照（彻底绕开 CATIA 对 DevSandbox.catvba 路径的旧模块表缓存）
+    Dim snapPath As String
+    snapPath = CreateFreshExecSnapshot(sandboxPath)
+
+    ' 7. 执行最新快照里的目标宏（传入正确的枚举值 2 = catScriptLibraryTypeVBAProject）
+    ExecuteCatvbaScript snapPath, entryItem.moduleName, entryItem.EntryPoint
+End Sub
+
+
+Private Function HasComponent(ByVal vbProj As Object, ByVal compName As String) As Boolean
+    On Error Resume Next
+    Dim c As Object
+    Set c = vbProj.VBComponents(compName)
+    HasComponent = (Not c Is Nothing)
+    Set c = Nothing
+    Err.Clear
+    On Error GoTo 0
+End Function
+
+
+'--------------------------------------------------------------------------
+' 创建全新路径的瞬态执行快照（使用 Chr$(92) 拼接反斜杠防转义丢失）
+'--------------------------------------------------------------------------
+Private Function CreateFreshExecSnapshot(ByVal sandboxPath As String) As String
+    Dim sep As String
+    sep = Chr$(92)
+
+    Dim tempDir As String
+    tempDir = Environ$("TEMP")
+    If Len(tempDir) = 0 Then tempDir = Mod_VbaEnv.GetCurrentVbaFolder()
+    If Right$(tempDir, 1) <> sep Then tempDir = tempDir & sep
+
+    ' 自动清理上一次遗留的临时快照文件
+    On Error Resume Next
+    Kill tempDir & "CATEM_Snap_*.catvba"
+    Err.Clear
+    On Error GoTo 0
+
+    Dim snapPath As String
+    snapPath = tempDir & "CATEM_Snap_" & Format$(Now, "hhnnss") & "_" & CLng(Timer * 100) & ".catvba"
+
+    BinaryCopyFile sandboxPath, snapPath
+    CreateFreshExecSnapshot = snapPath
+End Function
+
+
+Private Sub BinaryCopyFile(ByVal srcPath As String, ByVal dstPath As String)
+    Dim fSrc As Integer, fDst As Integer
+    Dim fileLenBytes As Long
+    Dim buf() As Byte
+
+    fSrc = FreeFile
+    Open srcPath For Binary Access Read Shared As #fSrc
+        fileLenBytes = LOF(fSrc)
+        If fileLenBytes > 0 Then
+            ReDim buf(0 To fileLenBytes - 1)
+            Get #fSrc, , buf
+        End If
+    Close #fSrc
+
+    fDst = FreeFile
+    Open dstPath For Binary Access Write As #fDst
+        If fileLenBytes > 0 Then
+            Put #fDst, , buf
+        End If
+    Close #fDst
+End Sub
+
+
+'--------------------------------------------------------------------------
+' 从当前 VBE 已挂载工程中锁定 DevSandbox.catvba
+'--------------------------------------------------------------------------
+Private Function GetMountedSandboxProject(ByVal sandboxPath As String) As Object
+    Dim apc As Object
+    On Error Resume Next
+    #If VBA7 Then
+        Set apc = CreateObject("MSAPC.Apc.7.1")
+    #Else
+        Set apc = CreateObject("MSAPC.Apc.6.2")
+    #End If
+    If apc Is Nothing Then Exit Function
+
+    Dim vbeObj As Object
+    Set vbeObj = apc.vbe
+    If vbeObj Is Nothing Then Exit Function
+
+    Dim p As Object
+    For Each p In vbeObj.VBProjects
+        Dim pFile As String
+        pFile = ""
+        pFile = p.fileName
+        If StrComp(pFile, sandboxPath, vbTextCompare) = 0 Then
+            Set GetMountedSandboxProject = p
+            Exit Function
+        End If
+    Next p
+    On Error GoTo 0
+End Function
+
+
+'--------------------------------------------------------------------------
+' 可靠保存沙盒工程（打开 VBE 窗口并选中沙盒组件触发保存，校验 Saved 状态）
+'--------------------------------------------------------------------------
+Private Sub SaveSandboxProject(ByVal vbProj As Object, ByVal sandboxPath As String)
+    On Error Resume Next
+
+    ' 1. 尝试 APC Project.Save
+    Dim apc As Object
+    #If VBA7 Then
+        Set apc = CreateObject("MSAPC.Apc.7.1")
+    #Else
+        Set apc = CreateObject("MSAPC.Apc.6.2")
+    #End If
+
+    If Not apc Is Nothing Then
+        Dim apcProj As Object
+        For Each apcProj In apc.Projects
+            Dim dispName As String
+            dispName = ""
+            dispName = apcProj.DisplayName
+            If StrComp(dispName, sandboxPath, vbTextCompare) = 0 Then
+                apcProj.Save
+                DoEvents
+                If vbProj.Saved Then Exit Sub
+            End If
+        Next apcProj
+    End If
+    Err.Clear
+
+    ' 2. 激活 VBE 窗口中的沙盒组件，执行文件保存指令（ID:=3）
+    Dim vbeObj As Object
+    Set vbeObj = vbProj.vbe
+    If Not vbeObj Is Nothing Then
+        Dim prevVisible As Boolean
+        prevVisible = vbeObj.MainWindow.Visible
+        vbeObj.MainWindow.Visible = True
+        Set vbeObj.ActiveVBProject = vbProj
+        If vbProj.VBComponents.Count > 0 Then
+            vbProj.VBComponents(vbProj.VBComponents.Count).Activate
+        End If
+        DoEvents
+
+        Dim saveCtrl As Object
+        Set saveCtrl = vbeObj.CommandBars.FindControl(Id:=3)
+        If Not saveCtrl Is Nothing Then
+            saveCtrl.Execute
+            DoEvents
+        End If
+
+        vbeObj.MainWindow.Visible = prevVisible
+    End If
+    Err.Clear
+    On Error GoTo 0
+
+    If Not vbProj.Saved Then
+        Set Me.ImportCache = New Collection
+        Err.Raise vbObjectError + 521, "Cls_BtnHandler.SaveSandboxProject", _
+                  "沙盒工程 DevSandbox.catvba 自动保存未生效。" & vbCrLf & _
+                  "请打开 VBE (Alt+F11) 选中 DevSandbox 按一次 Ctrl+S 保存后再试。"
+    End If
+End Sub
+
+
+Private Function ImportIfModified(ByVal vbProj As Object, ByRef list As Collection) As Boolean
+    ImportIfModified = False
+    Dim item As Cls_MacroItem
+    For Each item In list
+        Dim curStamp As String
+        curStamp = CStr(FileDateTime(item.filePath))
+
+        Dim lastStamp As String
+        lastStamp = GetCachedStamp(item.filePath)
+
+        Dim compExists As Boolean
+        compExists = HasComponent(vbProj, item.moduleName)
+
+        If compExists And lastStamp = curStamp Then
+            GoTo NextItem
+        End If
+
+        On Error Resume Next
+        Dim comp As Object
+        Set comp = vbProj.VBComponents(item.moduleName)
+        If Not comp Is Nothing Then
+            vbProj.VBComponents.Remove comp
+            DoEvents
+            Set comp = Nothing
+        End If
+        Err.Clear
+        On Error GoTo 0
+
+        On Error Resume Next
+        vbProj.VBComponents.Import item.filePath
+        If Err.Number <> 0 Then
+            Dim errDesc As String
+            errDesc = Err.Description
+            Err.Clear
+            On Error GoTo 0
+            Err.Raise vbObjectError + 516, "Cls_BtnHandler.ImportIfModified", _
+                      "导入沙盒失败：" & item.filePath & vbCrLf & "原因：" & errDesc
+        End If
+        On Error GoTo 0
+
+        SetCachedStamp item.filePath, curStamp
+        ImportIfModified = True
+
+NextItem:
+    Next item
+End Function
+
+
+Private Function GetCachedStamp(ByVal keyPath As String) As String
+    If Me.ImportCache Is Nothing Then Exit Function
+    On Error Resume Next
+    GetCachedStamp = Me.ImportCache(LCase$(keyPath))
+    Err.Clear
+    On Error GoTo 0
+End Function
+
+Private Sub SetCachedStamp(ByVal keyPath As String, ByVal stampVal As String)
+    If Me.ImportCache Is Nothing Then Exit Sub
+    Dim k As String
+    k = LCase$(keyPath)
+    On Error Resume Next
+    Me.ImportCache.Remove k
+    Err.Clear
+    Me.ImportCache.Add stampVal, k
+    On Error GoTo 0
+End Sub
+
+
+'==========================================================================
+' 统一通过晚绑定 SystemService.ExecuteScript 跨工程执行
+'==========================================================================
+Private Sub ExecuteCatvbaScript(ByVal vbaPath As String, ByVal modName As String, ByVal EntryPoint As String)
+    If Len(vbaPath) = 0 Then Err.Raise vbObjectError + 517, "Cls_BtnHandler", "目标 .catvba 路径为空。"
+    If Len(modName) = 0 Then modName = "Main"
+    If Len(EntryPoint) = 0 Then EntryPoint = "CATMain"
+
+    Dim ss As Object
+    Set ss = CATIA.SystemService
+
+    Dim params As Variant
+    params = Array()
+
+    Call ss.ExecuteScript(vbaPath, SCRIPT_LIB_VBA, modName, EntryPoint, params)
+End Sub
