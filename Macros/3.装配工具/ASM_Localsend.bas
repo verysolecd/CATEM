@@ -1,11 +1,11 @@
-Attribute VB_Name = "ASM_2Localsend"
+Attribute VB_Name = "ASM_Localsend"
 '{Ep:sendDir}
 '{Caption:备份到路径}
 '{ControlTipText:send当前根产品到路径}
 '{BackColor:}
 Option Explicit
 
-Private Const mdlname As String = "ASM_2Localsend"
+Private Const mdlname As String = "ASM_Localsend"
 
 Sub sendDir()
     If Not KCL.CanExecute("ProductDocument,DrawingDocument,PartDocument") Then Exit Sub

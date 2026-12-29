@@ -1,4 +1,4 @@
-Attribute VB_Name = "ASM_3LocalSave"
+Attribute VB_Name = "ASM_LocalSave"
 '------宏信息-----------------------------------------------------
 '{EP:Localsave}
 '{Caption:保存本地}
@@ -7,7 +7,7 @@ Attribute VB_Name = "ASM_3LocalSave"
 Option Explicit
 
 Private docs As Object
-Private Const mdlname As String = "ASM_3LocalSave"
+Private Const mdlname As String = "ASM_LocalSave"
 
 Sub Localsave()
     Dim origAlert As Boolean: origAlert = CATIA.DisplayFileAlerts

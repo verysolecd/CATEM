@@ -1,4 +1,4 @@
-Attribute VB_Name = "ASM_1ex2stp"
+Attribute VB_Name = "ASM_ex2stp"
 '{Caption:导出stp}
 '{ControlTipText: 一键导出stp并压缩到指定路径或本身目录}
 
@@ -14,7 +14,7 @@ Option Explicit
 
 Private ErrorMessage As String
 Private zippath As String
-Private Const mdlname As String = "ASM_1ex2stp"
+Private Const mdlname As String = "ASM_ex2stp"
 Private Const SEP_SUFFIX As String = "._"   ' 与 ASM_PNMgr 保持一致的右侧后缀锚点
 
 ' --- 宏快捷键入口 ---
