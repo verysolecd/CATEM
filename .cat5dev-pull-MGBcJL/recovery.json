@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "rootPath": "d:\\Coding\\CATEM",
+  "backup": "d:\\Coding\\CATEM\\.cat5dev-pull-MGBcJL\\backup",
+  "modulesExisted": true,
+  "writes": [
+    "Cls_BtnHandler.cls",
+    "Mod_MouseWheel.bas"
+  ],
+  "deletions": [],
+  "originalFiles": [
+    "Cls_BtnHandler.cls",
+    "Cls_MacroItem.cls",
+    "Cls_TopBarHandler.cls",
+    "FRM_catem.frm",
+    "Mod_Launcher.bas",
+    "Mod_MouseWheel.bas",
+    "Mod_Scanner.bas",
+    "Mod_VbaEnv.bas"
+  ]
+}

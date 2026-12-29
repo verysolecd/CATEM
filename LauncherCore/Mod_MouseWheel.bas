@@ -1,6 +1,6 @@
 Option Explicit
 '==========================================================================
-' Mod_MouseWheel.bas  -- 64位安全 Frame 鼠标滚轮支持模块（WH_MOUSE_LL）
+' Mod_MouseWheel.bas  -- 64位安全 Frame 鼠标滚轮支持模块（极速短路版）
 '==========================================================================
 
 #If VBA7 Then
@@ -55,10 +55,12 @@ End Type
 
 Private Const WH_MOUSE_LL As Long = 14
 Private Const WM_MOUSEWHEEL As Long = &H20A
-Private Const SCROLL_STEP As Single = 34 ' 每次滚轮滚动步长（约一行按钮高度）
+Private Const SCROLL_STEP As Single = 34
 
 Private mTargetForm As Object
 Private mTargetFrame As MSForms.Frame
+Private mDpiX As Double
+Private mDpiY As Double
 
 
 Public Sub HookMouseWheel(ByVal frm As Object, ByVal fra As MSForms.Frame)
@@ -66,6 +68,7 @@ Public Sub HookMouseWheel(ByVal frm As Object, ByVal fra As MSForms.Frame)
     Set mTargetForm = frm
     Set mTargetFrame = fra
     mFormHwnd = FindWindow("ThunderDFrame", frm.Caption)
+    CacheScreenDpiScale
 
     If mFormHwnd <> 0 Then
         mHookHandle = SetWindowsHookEx(WH_MOUSE_LL, AddressOf LowLevelMouseProc, 0, 0)
@@ -89,31 +92,34 @@ Public Function LowLevelMouseProc(ByVal nCode As Long, ByVal wParam As LongPtr, 
 #Else
 Public Function LowLevelMouseProc(ByVal nCode As Long, ByVal wParam As Long, ByRef lParam As MSLLHOOKSTRUCT) As Long
 #End If
+    ' 极速短路：非滚轮消息在第一纳秒直接放行，零开销
+    If nCode < 0 Or wParam <> WM_MOUSEWHEEL Then
+        LowLevelMouseProc = CallNextHookEx(mHookHandle, nCode, wParam, lParam)
+        Exit Function
+    End If
+
     On Error GoTo SafeExit
+    If mFormHwnd <> 0 And Not mTargetFrame Is Nothing Then
+        If GetForegroundWindow() = mFormHwnd Then
+            If mTargetFrame.ScrollBars <> fmScrollBarsNone And mTargetFrame.ScrollHeight > mTargetFrame.InsideHeight Then
+                If IsCursorInsideFrame(lParam.pt) Then
+                    Dim wheelDelta As Long
+                    wheelDelta = GetHiWord(lParam.mouseData)
 
-    If nCode >= 0 And wParam = WM_MOUSEWHEEL Then
-        If Not mTargetFrame Is Nothing And mFormHwnd <> 0 Then
-            If GetForegroundWindow() = mFormHwnd Then
-                If mTargetFrame.ScrollBars <> fmScrollBarsNone And mTargetFrame.ScrollHeight > mTargetFrame.InsideHeight Then
-                    If IsCursorInsideFrame(lParam.pt) Then
-                        Dim wheelDelta As Long
-                        wheelDelta = GetHiWord(lParam.mouseData)
+                    Dim maxScroll As Single
+                    Dim newTop As Single
+                    maxScroll = mTargetFrame.ScrollHeight - mTargetFrame.InsideHeight
 
-                        Dim maxScroll As Single
-                        Dim newTop As Single
-                        maxScroll = mTargetFrame.ScrollHeight - mTargetFrame.InsideHeight
-
-                        If wheelDelta > 0 Then
-                            newTop = mTargetFrame.ScrollTop - SCROLL_STEP
-                        Else
-                            newTop = mTargetFrame.ScrollTop + SCROLL_STEP
-                        End If
-
-                        If newTop < 0 Then newTop = 0
-                        If newTop > maxScroll Then newTop = maxScroll
-
-                        mTargetFrame.ScrollTop = newTop
+                    If wheelDelta > 0 Then
+                        newTop = mTargetFrame.ScrollTop - SCROLL_STEP
+                    Else
+                        newTop = mTargetFrame.ScrollTop + SCROLL_STEP
                     End If
+
+                    If newTop < 0 Then newTop = 0
+                    If newTop > maxScroll Then newTop = maxScroll
+
+                    mTargetFrame.ScrollTop = newTop
                 End If
             End If
         End If
@@ -139,14 +145,11 @@ Private Function IsCursorInsideFrame(ByRef pt As POINTAPI) As Boolean
     Dim rcForm As RECT
     If GetWindowRect(mFormHwnd, rcForm) = 0 Then Exit Function
 
-    Dim dpiX As Double, dpiY As Double
-    GetScreenDpiScale dpiX, dpiY
-
     Dim frameLeftPx As Long, frameTopPx As Long, frameRightPx As Long, frameBottomPx As Long
-    frameLeftPx = rcForm.Left + CLng(mTargetFrame.Left * dpiX) + 4
-    frameTopPx = rcForm.Top + CLng(mTargetFrame.Top * dpiY) + 22
-    frameRightPx = frameLeftPx + CLng(mTargetFrame.Width * dpiX)
-    frameBottomPx = frameTopPx + CLng(mTargetFrame.Height * dpiY)
+    frameLeftPx = rcForm.Left + CLng(mTargetFrame.Left * mDpiX) + 4
+    frameTopPx = rcForm.Top + CLng(mTargetFrame.Top * mDpiY) + 22
+    frameRightPx = frameLeftPx + CLng(mTargetFrame.Width * mDpiX)
+    frameBottomPx = frameTopPx + CLng(mTargetFrame.Height * mDpiY)
 
     If pt.x >= frameLeftPx And pt.x <= frameRightPx And pt.y >= frameTopPx And pt.y <= frameBottomPx Then
         IsCursorInsideFrame = True
@@ -154,14 +157,16 @@ Private Function IsCursorInsideFrame(ByRef pt As POINTAPI) As Boolean
 End Function
 
 
-Private Sub GetScreenDpiScale(ByRef scaleX As Double, ByRef scaleY As Double)
+Private Sub CacheScreenDpiScale()
 #If VBA7 Then
     Dim hdc As LongPtr
 #Else
     Dim hdc As Long
 #End If
     hdc = GetDC(0)
-    scaleX = GetDeviceCaps(hdc, 88) / 72#
-    scaleY = GetDeviceCaps(hdc, 90) / 72#
+    mDpiX = GetDeviceCaps(hdc, 88) / 72#
+    mDpiY = GetDeviceCaps(hdc, 90) / 72#
     ReleaseDC 0, hdc
+    If mDpiX <= 0 Then mDpiX = 1#
+    If mDpiY <= 0 Then mDpiY = 1#
 End Sub

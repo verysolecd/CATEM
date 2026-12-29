@@ -328,6 +328,19 @@ End Sub
 Private Sub FinalizeForm(ByVal ttl As String, ByVal contentMaxW As Single, ByVal curTop As Single)
     Dim finalInsideW As Single: finalInsideW = contentMaxW + 2 * Frm_LH_gap
     Dim authorTop As Single: authorTop = curTop + 2
+
+    ' === [CATEM fix] Reset any persisted scroll canvas / design geometry inherited from .frx ===
+    On Error Resume Next
+    Me.ScrollBars = 0
+    Me.ScrollWidth = 0
+    Me.ScrollHeight = 0
+    Err.Clear
+    On Error GoTo 0
+
+    ' Hard safety net only for pathological measure/frx values; normal dialogs stay content-sized.
+    Const HARD_MAX_INSIDE_W As Single = 1000
+    If finalInsideW > HARD_MAX_INSIDE_W Then finalInsideW = HARD_MAX_INSIDE_W
+
     Set lblAuthor = Me.Controls.Add("Forms.Label.1", "lblAuthor", True)
     With lblAuthor
         .Caption = itl
@@ -345,16 +358,28 @@ Private Sub FinalizeForm(ByVal ttl As String, ByVal contentMaxW As Single, ByVal
         .WordWrap = False
         .AutoSize = False
     End With
-Dim finalInsideH As Single: finalInsideH = authorTop + lb_H + Frm_Top_gap
+
+    Dim finalInsideH As Single: finalInsideH = authorTop + lb_H + Frm_Top_gap
+
+    ' === [CATEM fix] Two-pass chrome compensation: size client first, then add real border delta ===
+    Dim chromeX As Single, chromeY As Single
     With Me
         .Caption = ttl
         .BackColor = Frm_color
         .Font.Size = cls_frontsize
         .StartUpPosition = 2
-        .Width = finalInsideW + (.Width - .InsideWidth)
-        .Height = finalInsideH + (.Height - .InsideHeight)
+        .Width = finalInsideW
+        chromeX = .Width - .InsideWidth
+        If chromeX < 0 Or chromeX > 80 Then chromeX = 0
+        .Width = finalInsideW + chromeX
+        .Height = finalInsideH
+        chromeY = .Height - .InsideHeight
+        If chromeY < 0 Or chromeY > 80 Then chromeY = 0
+        .Height = finalInsideH + chromeY
     End With
+
 End Sub
+
 Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
     If CloseMode = vbFormControlMenu Then
         Me.Tag = "UserClosed"
