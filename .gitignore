@@ -1,10 +1,3 @@
-# =========================
-# CATIA VBA / 编译产物
-# =========================
-
-# CATIA VBA 编译生成的二进制工程（由源码 .bas/.cls/.frm 重新导入生成，不入库）
-*.catvba
-
 # 编译 / 链接中间产物
 *.exe
 *.dll
@@ -59,10 +52,6 @@ CATCache/
 # 日志
 *.log
 
-# =========================
-# OS
-# =========================
-
 # Windows
 Thumbs.db
 ehthumbs.db
@@ -70,16 +59,6 @@ Desktop.ini
 
 # macOS
 .DS_Store
-
-# Linux
-*~
-
-# =========================
-# IDE
-# =========================
-
-# JetBrains
-.idea/
 
 # VSCode 用户级配置（工作区共享的 settings.json 已通过例外纳入版本控制）
 .vscode/*
