@@ -1,5 +1,5 @@
 Option Explicit
-' {GP:视图工具}
+' {GP:}
 ' {Caption:背景颜色切换}
 ' {ControlTipText:白/深蓝背景一键切换}
 
