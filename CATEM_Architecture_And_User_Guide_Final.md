@@ -1,107 +1,86 @@
-﻿# CATEM (CATIA V5 双轨混合宏启动器) 架构与使用说明
+﻿
+一、 CATEM 核心架构设计
 
-## 一、 项目概述与核心架构
+CATEM 旨在解决 CATIA V5 VBA 开发中的三大痛点：改完代码必须重启/重导、跨目录依赖难管理、CATIA 对同一 .catvba 路径的模块表缓存导致旧代码反复执行。
 
-**CATEM** 是一套专为 CATIA V5 打造的**纯原生 VBA 零外部依赖双轨混合宏启动器**。它融合了 `Catryx` 的外部工程隔离能力与 `Macro_menu` 的零配置注释标签机制，并彻底解决了 CATIA V5 64位环境下模块缓存、UTF-8 编码乱码、运行期自修改崩溃及原生控件无滚轮支持等底层痛点。
+1. 工程与目录结构 (D:\Coding\CATEM)
 
-### 1. 物理分层架构
-整个系统采用 **“稳态启动器内核 + 开放外部宏工作区 + 独立热加载沙盒”** 三层物理隔离设计：
-
-```text
+隐藏代码
+下载 SVG 格式图表
+ASCII
 D:\Coding\CATEM\
-├── CATEM.catvba                     <-- 【内核底座】UI窗体、双轨扫描器、滚轮钩子、公共工具库(KCL)
-├── DevSandbox.catvba                <-- 【沙盒中转库】专用于隔离热加载本地 .bas/.cls，保护主菜单不崩溃
-├── ExternalLibs\                    <-- 【外部多入口工程库】存放含多个功能模块的独立 .catvba 工程
-│   └── BomSuite.catvba
-└── Macros\                          <-- 【开放工作区】AI 直接编辑与工具挂载目录（支持中文路径）
-    ├── 01_零件工具\                  <-- 分组目录 1（文件夹名默认作为分组标题）
-    │   ├── MDL_Part2Product.bas     <-- 【轨道 A：纯文本开发态】AI 修改保存后点击即热加载运行
-    │   ├── MDL_Part2Product.bmp     <-- （可选）同名图标（支持 .bmp/.ico/.jpg/.gif）
-    │   └── 批量改属性\               <-- 复杂多模块宏（独占子文件夹，隔离私有依赖类）
-    │       ├── MDL_BatchProp.bas    <-- 主入口（含 {Caption:} 标签，生成菜单按钮）
-    │       └── Cls_PropRule.cls     <-- 私有依赖类（无 {Caption:}，随主宏按时间戳增量自动导入）
-    ├── 02_装配与焊点\                <-- 分组目录 2
-    │   └── 重型干涉检查工具包\       <-- 【轨道 B：独立外部工程包】（独占子文件夹）
-    │       ├── ClashAnalyzer.catvba
-    │       ├── Macro.json           <-- （可选）指定 moduleName / functionName / group / tooltip
-    │       └── ClashAnalyzer.ico
-    └── 03_工程图与BOM\               <-- 分组目录 3
-        ├── BOM_Export.bas           <-- 多入口 .catvba 的轻量代理跳转脚本
-        └── BOM_Import.bas
-```
+ ├── CATEM.catvba <-- 主启动器工程（内核常驻，提供UI与调度）
+ ├── DevSandbox.catvba <-- 开发态沙盒工程（VBE挂载一次即可，自动热加载目标）
+ ├── .vscode\settings.json <-- 锁定 .bas/.cls/.frm 为 GB18030 + CRLF 编码
+ └── Macros\ <-- 所有业务宏与共享库根目录
+ ├── _CommonLib\ <-- [全局公共依赖库] 自动注入沙盒，不生成菜单按钮
+ │ ├── KCL.bas <-- 通用基础库、全局变量、Bomline/p2col_map 结构体
+ │ ├── Cls_PDM.cls <-- CATIA 产品树遍历、BOM生成、双向同步与重命名引擎
+ │ ├── Cls_XLM.cls <-- Excel 自动化、表头映射、大纲分级与批量插图
+ │ ├── Cls_WsEvt.cls <-- Excel 工作簿关闭事件监听
+ │ ├── Cls_PropInfo.cls <-- 零件属性同步数据载体
+ │ ├── Cls_PerfMonitor.cls<-- 分阶段性能耗时诊断器
+ │ ├── Cls_DynaWD.cls <-- 统一动态弹窗/悬浮工具栏引擎（已适配沙盒路由）
+ │ ├── Cls_allBTNEVT.cls <-- 动态控件事件代理
+ │ └── Frm_DynaWD.frm <-- 动态弹窗底层窗体（含同名 .frx）
+ ├── 1_读写与BOM\ <-- 业务分组目录 1
+ │ ├── RW_attmgr.bas <-- 属性管理（读取/写回）
+ │ └── RW_Cbom.bas <-- BOM 导出与双向同步
+ └── 3_装配工具\ <-- 业务分组目录 2
+ ├── ASM_1ex2stp.bas <-- 一键导出 STP 并压缩归档
+ └── ASM_PNMgr.bas <-- 件号/实例名批量修改与序号重排
+请谨慎使用此类代码。
 
----
+2. 核心模块职责划分
 
-## 二、 实测验证有效的六大底层关键机制
+• 启动器内核（固化在 CATEM.catvba 中，列入 Mod_VbaEnv.IsKernelModule 白名单）：
+• Mod_Launcher.bas：CATIA 宏入口（CATMain），以非模态弹出主工具箱。
+• FRM_catem.frm：自适应宽高的主面板，支持顶部关键字实时搜索、分组流式布局及 Dev热加载 开关。
+• Mod_Scanner.bas：零外部依赖双轨扫描器（自动识别 UTF-8 / GBK 文件头注释标签），支持扫描外部独立 .catvba 包与本地 .bas / .cls / .frm 源码。
+• Cls_BtnHandler.cls：三轨执行路由与沙盒热加载控制器（带窗体级 FileDateTime 时间戳缓存，未修改文件 0ms 跳过）。
+• Mod_VbaEnv.bas / Mod_MouseWheel.bas / Cls_MacroItem.cls / Cls_TopBarHandler.cls：环境定位、64位安全鼠标滚轮钩子与元数据模型。
+• 共享库（Macros\_CommonLib\）：
+• 架构决策：坚持使用明文源码自动注入，不打包为独立 CommonLib.catvba（VBA 禁止跨工程传递 Bomline 等自定义结构体及直接调用标准模块函数）。
+• 常驻机制：点击任意业务按钮时，Cls_BtnHandler 自动按 .cls → .frm → .bas 顺序将 _CommonLib 增量导入 DevSandbox.catvba 并保留常驻；切换不同业务文件夹时仅清理非当前目录的旧业务模块，防止跨目录同名模块污染。
 
-本项目在研发与实测中攻克了 CATIA V5 VBA 宿主的六项关键底层限制，所有核心路径均已实测跑通：
+3. 三轨执行路由机制
 
-1. **沙盒隔离 + 瞬态快照执行（彻底杜绝闪退与缓存）**
-   * **原理**：严禁在正在执行的 `CATEM.catvba` 工程内部自修改 `CodeModule`（会导致调用栈破坏引发闪退）。在 `DevMode` 下，启动器将修改过的 `.cls`/`.bas` 增量导入独立的 `DevSandbox.catvba`，触发保存后复制生成带动态时间戳的临时快照 `%TEMP%\CATEM_Snap_xxx.catvba`（使用 `Chr$(92)` 安全拼接反斜杠）并清理旧快照，最后跨工程调用快照执行，彻底破除 CATIA 宿主的路径级模块表缓存与文件占用锁。
-2. **CATIA 官方 `CatScriptLibraryType` 正确枚举与晚绑定**
-   * **原理**：调用 `SystemService.ExecuteScript` 执行 `.catvba` 工程时，库类型参数必须传入 **`2`（`catScriptLibraryTypeVBAProject`）**（`1` 为普通脚本文件夹），且 `SystemService` 对象必须声明为晚绑定 `Object`，以绕开 CATIA 类型库中 `SafeArray` 参数的受限接口编译报错。
-3. **`FileDateTime` 增量时间戳缓存（零冗余卡顿）**
-   * **原理**：内存中维护文件修改时间戳缓存，点击宏按钮检查同文件夹依赖时，未修改的 `.cls`/`.bas` 直接 **0ms 跳过**，仅重新导入 AI 刚刚修改保存过的文件。
-4. **原生 Win32 API 双编码全兼容扫描**
-   * **原理**：利用 `kernel32` 的 `MultiByteToWideChar` 原生 API，自动兼容 VS Code / AI 默认生成的 **UTF-8（无 BOM）**、**UTF-8（带 BOM）** 以及 VBE 导出的 **ANSI/GBK** 文件，确保中文注释标签零乱码识别；使用 `GetAttr` 探测同名图标，避免嵌套调用 `Dir()` 破坏外层目录枚举指针。
-5. **64 位安全低级鼠标钩子（`WH_MOUSE_LL`）**
-   * **原理**：弃用 64 位 CATIA 下极易崩溃的窗口子类化（Subclassing），采用低级鼠标钩子监听 `WM_MOUSEWHEEL` 并校验前台窗口焦点与 `Frame` 屏幕坐标范围，实现平滑滚轮上下滑动，窗体关闭时双重卸载钩子。
-6. **智能列数自适应（1~3 列动态伸缩 UI）**
-   * **原理**：废除老旧的 `MultiPage` 分页控件，采用顶部实时搜索框 + 单一滚动 `Frame` 流式分组卡片。渲染时自动统计当前过滤结果中单组最大按钮数，在 `1 ~ 3` 列之间动态切换整窗与顶部栏宽度（宏少时自动收窄并填满单列零留白，宏多时自动展开为 2~3 列网格），高度随内容行数自适应伸缩。
+1. 轨道 1（外部独立 .catvba 稳态包）：若某子文件夹下存在独立的 .catvba（非自身且非 DevSandbox），直接通过 SystemService.ExecuteScript(..., 2, ...) 跨工程调用（兼容 Macro.json）。
+2. 轨道 2（开发态 · Dev热加载 勾选）：
+• 增量导入 _CommonLib + 当前业务目录所有依赖到已挂载的 DevSandbox.catvba；
+• 触发 VBE 保存 DevSandbox.catvba 落盘；
+• 二进制复制生成带时间戳的瞬态快照 %TEMP%\CATEM_Snap_xxx.catvba 并执行（彻底绕开 CATIA 对同一路径的旧模块表缓存）。
+3. 轨道 3（发布态 · Dev热加载 取消勾选）：所有业务模块与 _CommonLib 已固化编译在主 .catvba 内，直接调用自身工程过程，零磁盘 I/O。
 
----
+二、 标准使用与开发规范
 
-## 三、 核心工程模块清单
 
-项目共由 **7 个核心模块/类/窗体** 构成，100% 原生 VBA + Win32 API，零第三方 COM / `.NET` 引用：
+1. 环境初始化（仅需操作一次）
 
-| 模块名称 | 类型 | 核心职责 |
-| :--- | :--- | :--- |
-| **`Mod_Launcher.bas`** | 标准模块 | CATIA 宏对话框（`Alt + F8`）或工具栏按钮绑定的唯一入口（`CATMain`），以 `vbModeless` 方式启动主窗体。 |
-| **`Mod_VbaEnv.bas`** | 标准模块 | 通过 `MSAPC.Apc` 的 `ExecutingProject` 精准锁定启动器自身 `.catvba` 路径与工程对象，提供内核白名单保护。 |
-| **`Mod_Scanner.bas`** | 标准模块 | 递归扫描 `Macros/`，按双轨优先级解析外部 `.catvba`（支持 `Macro.json` / `.txt`）及纯文本 `.bas`/`.cls` 头部标签，绑定同名图标。 |
-| **`Cls_MacroItem.cls`** | 类模块 | 宏元数据模型，区分外部独立 `.catvba` 与纯文本热加载模块，区分主入口按钮与隐藏依赖类。 |
-| **`Cls_BtnHandler.cls`** | 类模块 | 动态按钮事件代理，负责 `FileDateTime` 增量热导入、沙盒保存落盘、瞬态快照生成及跨工程 `ExecuteScript` 调度。 |
-| **`Mod_MouseWheel.bas`** | 标准模块 | 提供 64 位安全的 `WH_MOUSE_LL` 鼠标滚轮钩子，支持主容器 `fraMain` 上下滚动及 DPI 坐标换算。 |
-| **`FRM_catem.frm`**<br>**`Cls_TopBarHandler.cls`** | 窗体 & 类 | 无设计期控件的全动态扁平化单页 UI，支持顶部搜索框实时过滤、`Dev热加载` 状态同步及 1~3 列智能自适应宽高伸缩。 |
+1. 编码隔离配置：在 D:\Coding\CATEM\.vscode\settings.json 中配置 [vb] 语言覆盖，确保所有 .bas / .cls / .frm 保存为 GB18030 编码 + CRLF 换行，且文件首行必须包含正确的 Attribute VB_Name = "模块名"。
+2. 挂载开发沙盒：打开 CATIA V5 → 按 Alt + F8 → 点击 [宏库...] → [添加现有库] → 选择 D:\Coding\CATEM\DevSandbox.catvba。
+3. 启动工具箱：在 Alt + F8 列表中选择 CATEM.catvba 下的 Mod_Launcher.CATMain 运行即可（建议绑定到 CATIA 自定义工具栏图标）。
 
----
+2. 新增业务宏开发规范
 
-## 四、 首次部署与日常使用规范
+在 Macros\<分组目录>\ 下新建 .bas 文件，在第一个 Sub/Function 之前按以下注释格式编写元数据即可被自动识别并生成按钮：
+vb
+Attribute VB_Name = "模块文件名"
+'{GP:分组名称} ' 可选，不写则默认使用所在文件夹名
+'{Ep:入口过程名} ' 可选，兼容 {Entry:...}，不写默认调用 CATMain
+'{Caption:按钮显示文字} ' 必填！有此标签才会生成菜单按钮（依赖类不写此标签）
+'{ControlTipText:鼠标悬停提示} ' 可选
 
-### 1. 首次部署配置（仅需执行一次）
-1. 在 `CATEM.catvba` 同级目录下放置空白的 `DevSandbox.catvba`（及 `Macros` 文件夹）。
-2. 打开 CATIA，按 `Alt + F8` -> 点击 **`宏库...`** -> **`添加现有库`**，将 `CATEM.catvba` 与 `DevSandbox.catvba` 均添加挂载一次（受 CATIA V5 安全限制，无法通过纯代码自动调用 `AddFromFile` 挂载，但手动挂载一次后 CATIA 会永久写入 CATSettings，后续重启电脑与 CATIA 均自动带起，无需再次操作）。
-3. 确保 VBE 信任设置中已勾选 **“信任对 VBA 工程对象模型的访问”**。
-4. 绑定 `Mod_Launcher.CATMain` 至 CATIA 自定义工具栏或快捷键即可一键呼出。
+' --- 若需弹出动态参数框或悬浮工具栏，可追加以下 %UI 标签 ---
+'%Title 弹窗标题
+' %UI @V CheckBox chk_opt 选项说明 [True]
+' %UI @H TextBox txt_val 默认值
+' %UI @V Button btn_run 执行 #1E88E5 // 悬停提示
+Option Explicit
+请谨慎使用此类代码。
 
-### 2. 纯文本 `.bas` 宏编写规范（供 AI 协同开发）
-* **注释标签必须以单引号 `'` 开头**，位于第一个 `Sub` / `Function`之前的前 35 行内：
-  ```vb
-  Attribute VB_Name = "MDL_Part2Product"
-  Option Explicit
-  ' {GP:01_零件工具}
-  ' {Caption:零件转产品}
-  ' {ControlTipText:请先在结构树中选中目标零件}
+3. 迁移遗留代码时的 3 个必查检查点
 
-  Sub CATMain()
-      ' 业务代码（可直接调用沙盒或内核中常驻的 KCL 公共库函数）
-  End Sub
-  ```
-* **依赖模块规范**：同文件夹下的 `.cls` 类模块或未写 `{Caption:}` 的辅助 `.bas` 模块，不会在菜单上生成多余按钮，会在点击主宏时自动按先 `.cls` 后 `.bas` 的顺序增量热导入沙盒。
-* **编码建议**：外部 `.bas` 代码体中若包含中文弹窗提示，建议保存为 **GB2312/GBK** 编码（头部注释则 UTF-8 均兼容），以确保 VBE 导入后中文字符串显示完全正常。
-
-### 3. 本地目录与多入口 `.catvba` 管理建议
-* **分组排序**：在 `Macros/` 下用数字前缀建立 4~6 个业务大类目录（如 `01_建模特征`、`02_装配焊点`、`03_属性BOM`、`04_工程图`），文件夹名称即自动作为分组标题。
-* **独立 `.catvba` 存放规则**：单个独立的 `.catvba` 工程包必须独占一个子文件夹（不得与零散 `.bas` 混放在同一目录下）。
-* **多入口 `.catvba` 拆分**：若单个外部 `.catvba` 工程包含多个独立功能入口，建议将其存放在 `Macros/` 之外的 `ExternalLibs/` 目录中，并在对应的功能分组文件夹下为每个入口建立一个 5 行的轻量代理 `.bas`（通过 `ExecuteScript` 分别指向外部 `.catvba` 的不同模块与过程），从而在菜单中展示为多个独立按钮：
-  ```vb
-  ' {GP:03_工程图与BOM}
-  ' {Caption:导出BOM表}
-  ' {ControlTipText:从当前装配体导出结构化BOM}
-  Option Explicit
-  Sub CATMain()
-      Dim ss As Object: Set ss = CATIA.SystemService
-      ss.ExecuteScript "D:\Coding\CATEM\ExternalLibs\BomSuite.catvba", 2, "Mod_Export", "CATMain", Array()
-  End Sub
-  ```
+• 头部声明：所有 .bas / .cls 必须以 Attribute VB_Name = "xxx" 开头（且与文件名严格一致），否则导入沙盒后模块名会变成 Module1 / Class1 导致编译失败。
+• 窗体伴生文件：迁移 .frm 窗体时，必须连同同名的二进制 .frx 文件一起放入同一目录。
+• 沙盒动态窗体路由：凡是使用 Cls_DynaWD 的业务宏，必须使用已适配 P_FindProjectByModule 的新版 Cls_DynaWD.cls，确保悬浮工具栏在瞬态快照下能准确定位回调工程。

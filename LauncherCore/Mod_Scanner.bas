@@ -1,4 +1,3 @@
-' 在 Mod_Scanner.bas 顶部 Declarations 区域加入原生 API 声明
 #If VBA7 Then
     Private Declare PtrSafe Function MultiByteToWideChar Lib "kernel32" ( _
         ByVal CodePage As Long, ByVal dwFlags As Long, _
@@ -11,19 +10,17 @@
         ByVal lpWideCharStr As Long, ByVal cchWideChar As Long) As Long
 #End If
 
+Private Const TAG_EP As String = "{Ep:"
 Private Const CP_UTF8 As Long = 65001
 Private Const CP_ACP As Long = 0
 Private Const MB_ERR_INVALID_CHARS As Long = &H8
-
-
-
 
 Option Explicit
 '==========================================================================
 ' Mod_Scanner.bas  -- 双轨文件流扫描 + 标签/JSON解析引擎（零外部依赖）
 '--------------------------------------------------------------------------
 ' 优先级 1：子文件夹内存在独立 .catvba -> 按 Catryx 跨文件稳态模式登记
-' 优先级 2：否则扫描 .bas / .cls     -> 按 DevMode 纯文本热加载模式登记
+' 优先级 2：否则扫描 .bas / .cls / .frm -> 按 DevMode 纯文本热加载模式登记
 '==========================================================================
 
 Private Const MAX_HEADER_LINES As Long = 35
@@ -67,7 +64,7 @@ Private Sub TraverseFolder(ByVal folderPath As String, ByRef col As Collection)
     Dim fullPath As String
     Dim attr As Long
 
-    ' 第一遍：收集当前目录子文件夹、.catvba 文件与 .bas/.cls 文件
+    ' 第一遍：收集当前目录子文件夹、.catvba 文件与 .bas/.cls/.frm 文件
     fileName = Dir(folderPath & "*.*", vbDirectory Or vbNormal)
     Do While fileName <> ""
         If fileName <> "." And fileName <> ".." Then
@@ -75,16 +72,17 @@ Private Sub TraverseFolder(ByVal folderPath As String, ByRef col As Collection)
             attr = GetAttr(fullPath)
 
             If (attr And vbDirectory) = vbDirectory Then
-                subDirs.Add fullPath & "\"
+                subDirs.Add fullPath & Chr$(92)
             Else
                 Dim ext As String
                 ext = LCase$(GetFileExt(fileName))
                 If ext = ".catvba" Then
-                    ' 排除启动器自身 .catvba
-                    If StrComp(fullPath, selfVbaPath, vbTextCompare) <> 0 Then
+                    ' 排除启动器自身 .catvba 与开发沙盒 DevSandbox.catvba
+                    If StrComp(fullPath, selfVbaPath, vbTextCompare) <> 0 And _
+                       StrComp(fileName, "DevSandbox.catvba", vbTextCompare) <> 0 Then
                         catvbaFiles.Add fullPath
                     End If
-                ElseIf ext = ".bas" Or ext = ".cls" Then
+                ElseIf ext = ".bas" Or ext = ".cls" Or ext = ".frm" Then
                     textFiles.Add fullPath
                 End If
             End If
@@ -101,7 +99,7 @@ Private Sub TraverseFolder(ByVal folderPath As String, ByRef col As Collection)
             If Not vbaItem Is Nothing Then col.Add vbaItem
         Next vbaPath
     Else
-        ' 优先级 2：无独立 .catvba，扫描纯文本 .bas / .cls 走热加载模式
+        ' 优先级 2：无独立 .catvba，扫描纯文本 .bas / .cls / .frm 走热加载模式
         Dim txtPath As Variant
         For Each txtPath In textFiles
             Dim tExt As String
@@ -216,7 +214,7 @@ End Function
 
 
 '==========================================================================
-' 优先级 2 解析：纯文本 .bas / .cls 文件头
+' 优先级 2 解析：纯文本 .bas / .cls / .frm 文件头
 '==========================================================================
 Private Function ParseModuleHeader(ByVal filePath As String, ByVal parentFolder As String, ByVal fileExt As String) As Cls_MacroItem
     Dim item As Cls_MacroItem
@@ -254,14 +252,14 @@ Private Function ParseModuleHeader(ByVal filePath As String, ByVal parentFolder 
         Next lineText
     End If
 
-    If fileExt = ".cls" Then item.IsEntryPoint = False
+    If fileExt = ".cls" Or fileExt = ".frm" Then item.IsEntryPoint = False
     Set ParseModuleHeader = item
 End Function
 
 
 Private Sub ParseCommentLine(ByVal rawLine As String, ByRef item As Cls_MacroItem)
     Dim v As String
-    v = ExtractTag(rawLine, TAG_GP)
+      v = ExtractTag(rawLine, TAG_GP)
     If Len(v) > 0 Then item.GroupName = v
 
     v = ExtractTag(rawLine, TAG_CAPTION)
@@ -274,6 +272,9 @@ Private Sub ParseCommentLine(ByVal rawLine As String, ByRef item As Cls_MacroIte
     If Len(v) > 0 Then item.TipText = v
 
     v = ExtractTag(rawLine, TAG_ENTRY)
+    If Len(v) > 0 Then item.EntryPoint = v
+
+    v = ExtractTag(rawLine, TAG_EP)
     If Len(v) > 0 Then item.EntryPoint = v
 
     v = ExtractTag(rawLine, TAG_MOD)
@@ -374,20 +375,6 @@ Private Function DecodeBytesWithCodePage(ByRef buf() As Byte, ByVal startIdx As 
 End Function
 
 
-Private Function DetectUtf8Bom(ByVal filePath As String) As Boolean
-    Dim fNum As Integer
-    fNum = FreeFile
-    On Error Resume Next
-    Open filePath For Binary As #fNum
-        If LOF(fNum) >= 3 Then
-            Dim b1 As Byte, b2 As Byte, b3 As Byte
-            Get #fNum, 1, b1: Get #fNum, 2, b2: Get #fNum, 3, b3
-            If b1 = &HEF And b2 = &HBB And b3 = &HBF Then DetectUtf8Bom = True
-        End If
-    Close #fNum
-    On Error GoTo 0
-End Function
-
 Private Function FindMatchingIcon(ByVal pathWithoutExt As String) As String
     Dim exts As Variant, i As Long
     exts = Array(".bmp", ".ico", ".jpg", ".jpeg", ".gif")
@@ -416,7 +403,7 @@ End Function
 
 Private Function GetFileNameWithoutExt(ByVal fullPath As String) As String
     Dim pos As Long, s As String
-    pos = InStrRev(fullPath, "\")
+    pos = InStrRev(fullPath, Chr$(92))
     s = IIf(pos > 0, Mid$(fullPath, pos + 1), fullPath)
     GetFileNameWithoutExt = StripExt(s)
 End Function
@@ -432,16 +419,16 @@ Private Function GetFolderName(ByVal folderPath As String) As String
     s = EnsureTrailingBackslash(folderPath)
     s = Left$(s, Len(s) - 1)
     Dim pos As Long
-    pos = InStrRev(s, "\")
+    pos = InStrRev(s, Chr$(92))
     GetFolderName = IIf(pos > 0, Mid$(s, pos + 1), s)
 End Function
 
 Private Function EnsureTrailingBackslash(ByVal path As String) As String
     If Len(path) = 0 Then
         EnsureTrailingBackslash = ""
-    ElseIf Right$(path, 1) = "\" Then
+    ElseIf Right$(path, 1) = Chr$(92) Then
         EnsureTrailingBackslash = path
     Else
-        EnsureTrailingBackslash = path & "\"
+        EnsureTrailingBackslash = path & Chr$(92)
     End If
 End Function

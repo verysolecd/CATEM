@@ -159,8 +159,7 @@ Public Function IsKernelModule(ByVal moduleName As String) As Boolean
         "Cls_MacroItem", _
         "Cls_BtnHandler", _
         "Cls_TopBarHandler", _
-        "FRM_catem", _
-        "KCL" _
+        "FRM_catem" _
     )
 
     Dim i As Long

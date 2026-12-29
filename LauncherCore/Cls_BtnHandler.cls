@@ -1,16 +1,7 @@
+
 Option Explicit
 '==========================================================================
-' Cls_BtnHandler.cls  -- 动态按钮事件代理（沙盒隔离热加载 + 无缓存快照执行）
-'--------------------------------------------------------------------------
-' 关键修复（CATIA Automation 官方枚举实证）：
-'   1. CATIA V5 类型库枚举 CatScriptLibraryType 真实定义：
-'        0 = catScriptLibraryTypeDocument
-'        1 = catScriptLibraryTypeDirectory   (普通脚本文件夹)
-'        2 = catScriptLibraryTypeVBAProject  (.catvba 工程文件)
-'        3 = catScriptLibraryTypeVSTAProject
-'      此前 SCRIPT_LIB_VBA 误写为 1，导致 CATIA 把 .catvba 当作普通目录检索，
-'      从而必然抛出 Unknown macro program。现已修正为 2。
-'   2. 使用 Chr$(92) 拼接目录反斜杠，修复 Temp 目录后缺少斜杠的 Bug。
+' Cls_BtnHandler.cls  -- 动态按钮事件代理（支持 _CommonLib 共享依赖 + 沙盒隔离热加载）
 '==========================================================================
 
 Public WithEvents Btn As MSForms.CommandButton
@@ -21,6 +12,7 @@ Public ImportCache As Collection     ' 窗体级 FileDateTime 缓存（未修改
 
 ' CATIA Automation 官方枚举：catScriptLibraryTypeVBAProject = 2
 Private Const SCRIPT_LIB_VBA As Long = 2
+Private Const COMMON_LIB_DIR As String = "_CommonLib"
 
 
 Private Sub Btn_Click()
@@ -66,56 +58,111 @@ Private Sub RunInIsolatedSandbox(ByVal entryItem As Cls_MacroItem)
                   "选择一次该 DevSandbox.catvba（仅需操作一次，CATIA 会永久记住）。"
     End If
 
-    ' 2. 收集待导入模块（根目录平铺宏仅导自身；子文件夹宏全量导入同目录依赖）
+    ' 2. 收集待导入模块（_CommonLib 全局依赖 + 当前目录业务依赖）
     Dim clsList As New Collection
+    Dim frmList As New Collection
     Dim basList As New Collection
+    Dim allowedNames As Object
+    Set allowedNames = CreateObject("Scripting.Dictionary")
+    allowedNames.CompareMode = vbTextCompare
+
     Dim thisFolder As String
     Dim macrosRoot As String
+    Dim commonFolder As String
     thisFolder = entryItem.folderPath
     macrosRoot = Mod_VbaEnv.GetMacrosRootFolder()
+    commonFolder = macrosRoot & COMMON_LIB_DIR & Chr$(92)
 
+    ' 2.1 先收集 _CommonLib 下的全部公共依赖
+    CollectFolderModules commonFolder, clsList, frmList, basList, allowedNames
+
+    ' 2.2 再收集当前业务宏及同目录依赖
     If StrComp(thisFolder, macrosRoot, vbTextCompare) = 0 Then
-        basList.Add entryItem
-    Else
-        Dim mItem As Cls_MacroItem
-        For Each mItem In Me.AllMacros
-            If Not mItem.IsExternalCatvba And StrComp(mItem.folderPath, thisFolder, vbTextCompare) = 0 Then
-                If Not Mod_VbaEnv.IsKernelModule(mItem.moduleName) Then
-                    If LCase$(mItem.fileExt) = ".cls" Then
-                        clsList.Add mItem
-                    Else
-                        basList.Add mItem
-                    End If
-                End If
-            End If
-        Next mItem
+        AddModuleToTypedList entryItem, clsList, frmList, basList, allowedNames
+    ElseIf StrComp(thisFolder, commonFolder, vbTextCompare) <> 0 Then
+        CollectFolderModules thisFolder, clsList, frmList, basList, allowedNames
     End If
 
-    ' 3. 增量导入（严格先 .cls 后 .bas，仅重导修改过的文件）
+    ' 3. 清理沙盒中不属于本次依赖集的残留组件（防跨目录同名模块污染，_CommonLib 常驻保留）
     Dim hasChanged As Boolean
-    hasChanged = False
+    hasChanged = CleanupStaleComponents(sandboxProj, allowedNames)
+
+    ' 4. 增量导入（严格按 .cls -> .frm -> .bas 顺序，仅重导修改过的文件）
     If ImportIfModified(sandboxProj, clsList) Then hasChanged = True
+    If ImportIfModified(sandboxProj, frmList) Then hasChanged = True
     If ImportIfModified(sandboxProj, basList) Then hasChanged = True
 
-    ' 4. 确认目标模块确实已在沙盒内存组件列表中
+    ' 5. 确认目标模块确实已在沙盒内存组件列表中
     If Not HasComponent(sandboxProj, entryItem.moduleName) Then
         Err.Raise vbObjectError + 522, "Cls_BtnHandler", _
                   "模块 [" & entryItem.moduleName & "] 未能导入沙盒工程。" & vbCrLf & _
                   "请检查文件头部 Attribute VB_Name 是否与文件名一致：" & entryItem.filePath
     End If
 
-    ' 5. 若有文件变更或工程未保存，强制落盘保存 DevSandbox.catvba
+    ' 6. 若有文件变更或工程未保存，强制落盘保存 DevSandbox.catvba
     If hasChanged Or Not sandboxProj.Saved Then
         SaveSandboxProject sandboxProj, sandboxPath
     End If
 
-    ' 6. 生成全新路径的瞬态执行快照（彻底绕开 CATIA 对 DevSandbox.catvba 路径的旧模块表缓存）
+    ' 7. 生成全新路径的瞬态执行快照（绕开 CATIA 对 DevSandbox.catvba 的旧模块表缓存）
     Dim snapPath As String
     snapPath = CreateFreshExecSnapshot(sandboxPath)
 
-    ' 7. 执行最新快照里的目标宏（传入正确的枚举值 2 = catScriptLibraryTypeVBAProject）
+    ' 8. 执行最新快照里的目标宏
     ExecuteCatvbaScript snapPath, entryItem.moduleName, entryItem.EntryPoint
 End Sub
+
+
+Private Sub CollectFolderModules(ByVal targetFolder As String, _
+                                 ByRef clsList As Collection, _
+                                 ByRef frmList As Collection, _
+                                 ByRef basList As Collection, _
+                                 ByRef allowedNames As Object)
+    Dim mItem As Cls_MacroItem
+    For Each mItem In Me.AllMacros
+        If Not mItem.IsExternalCatvba And StrComp(mItem.folderPath, targetFolder, vbTextCompare) = 0 Then
+            If Not Mod_VbaEnv.IsKernelModule(mItem.moduleName) Then
+                AddModuleToTypedList mItem, clsList, frmList, basList, allowedNames
+            End If
+        End If
+    Next mItem
+End Sub
+
+
+Private Sub AddModuleToTypedList(ByVal mItem As Cls_MacroItem, _
+                                 ByRef clsList As Collection, _
+                                 ByRef frmList As Collection, _
+                                 ByRef basList As Collection, _
+                                 ByRef allowedNames As Object)
+    If allowedNames.Exists(mItem.moduleName) Then Exit Sub
+    allowedNames.Add mItem.moduleName, True
+
+    Select Case LCase$(mItem.fileExt)
+        Case ".cls": clsList.Add mItem
+        Case ".frm": frmList.Add mItem
+        Case Else:   basList.Add mItem
+    End Select
+End Sub
+
+
+Private Function CleanupStaleComponents(ByVal vbProj As Object, ByVal allowedNames As Object) As Boolean
+    CleanupStaleComponents = False
+    Dim i As Long
+    Dim comp As Object
+    For i = vbProj.VBComponents.Count To 1 Step -1
+        Set comp = vbProj.VBComponents(i)
+        ' 仅清理标准模块(1)、类模块(2)、窗体(3)
+        If comp.Type = 1 Or comp.Type = 2 Or comp.Type = 3 Then
+            If Not allowedNames.Exists(comp.Name) Then
+                On Error Resume Next
+                vbProj.VBComponents.Remove comp
+                If Err.Number = 0 Then CleanupStaleComponents = True
+                Err.Clear
+                On Error GoTo 0
+            End If
+        End If
+    Next i
+End Function
 
 
 Private Function HasComponent(ByVal vbProj As Object, ByVal compName As String) As Boolean
@@ -129,9 +176,6 @@ Private Function HasComponent(ByVal vbProj As Object, ByVal compName As String) 
 End Function
 
 
-'--------------------------------------------------------------------------
-' 创建全新路径的瞬态执行快照（使用 Chr$(92) 拼接反斜杠防转义丢失）
-'--------------------------------------------------------------------------
 Private Function CreateFreshExecSnapshot(ByVal sandboxPath As String) As String
     Dim sep As String
     sep = Chr$(92)
@@ -141,7 +185,6 @@ Private Function CreateFreshExecSnapshot(ByVal sandboxPath As String) As String
     If Len(tempDir) = 0 Then tempDir = Mod_VbaEnv.GetCurrentVbaFolder()
     If Right$(tempDir, 1) <> sep Then tempDir = tempDir & sep
 
-    ' 自动清理上一次遗留的临时快照文件
     On Error Resume Next
     Kill tempDir & "CATEM_Snap_*.catvba"
     Err.Clear
@@ -178,9 +221,6 @@ Private Sub BinaryCopyFile(ByVal srcPath As String, ByVal dstPath As String)
 End Sub
 
 
-'--------------------------------------------------------------------------
-' 从当前 VBE 已挂载工程中锁定 DevSandbox.catvba
-'--------------------------------------------------------------------------
 Private Function GetMountedSandboxProject(ByVal sandboxPath As String) As Object
     Dim apc As Object
     On Error Resume Next
@@ -209,13 +249,9 @@ Private Function GetMountedSandboxProject(ByVal sandboxPath As String) As Object
 End Function
 
 
-'--------------------------------------------------------------------------
-' 可靠保存沙盒工程（打开 VBE 窗口并选中沙盒组件触发保存，校验 Saved 状态）
-'--------------------------------------------------------------------------
 Private Sub SaveSandboxProject(ByVal vbProj As Object, ByVal sandboxPath As String)
     On Error Resume Next
 
-    ' 1. 尝试 APC Project.Save
     Dim apc As Object
     #If VBA7 Then
         Set apc = CreateObject("MSAPC.Apc.7.1")
@@ -238,7 +274,6 @@ Private Sub SaveSandboxProject(ByVal vbProj As Object, ByVal sandboxPath As Stri
     End If
     Err.Clear
 
-    ' 2. 激活 VBE 窗口中的沙盒组件，执行文件保存指令（ID:=3）
     Dim vbeObj As Object
     Set vbeObj = vbProj.vbe
     If Not vbeObj Is Nothing Then

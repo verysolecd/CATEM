@@ -1,12 +1,14 @@
 Option Explicit
 '==========================================================================
-' FRM_catem.frm  -- 主窗体（自适应宽高反推 + 顶部实时搜索 + 单 Frame 流式分组）
+' FRM_catem.frm  -- 主窗体（智能列数自适应 + 顶部实时搜索 + 单 Frame 流式分组）
 '--------------------------------------------------------------------------
 ' 已集成：
-'   1. 按固定按钮舒适尺寸反推窗体宽度，按实际内容行数自适应伸缩窗体高度
-'   2. 顶部实时搜索框 + Dev热加载开关状态实时同步
-'   3. 接入 mImportCache 文件修改时间戳缓存（0ms 跳过未改动依赖）
-'   4. 接入 Mod_MouseWheel 64位安全鼠标滚轮生命周期绑定
+'   1. 智能列数自适应（1~3列）：统计当前过滤结果中单组最大按钮数，自动在 1~3 列间
+'      动态切换整窗与顶部栏宽度，彻底解决宏较少时右侧留白过多的问题；
+'   2. 按实际内容行数自适应伸缩窗体高度，超出上限自动启用垂直滚动条；
+'   3. 顶部实时搜索框 + Dev热加载开关状态实时同步；
+'   4. 接入 mImportCache 文件修改时间戳缓存（0ms 跳过未改动依赖）；
+'   5. 接入 Mod_MouseWheel 64位安全鼠标滚轮生命周期绑定。
 '==========================================================================
 
 ' --- 模块级状态 ---
@@ -16,87 +18,77 @@ Private mTopBarHandler As Cls_TopBarHandler
 Private mImportCache As Collection
 
 ' --- 动态创建的控件引用 ---
+Private mTopBar As MSForms.Frame
 Private mTxtSearch As MSForms.TextBox
 Private mChkDevMode As MSForms.CheckBox
 Private mFraMain As MSForms.Frame
 
-' --- 布局常量（按按钮舒适尺寸驱动，自动反推窗体大小） ---
+' --- 布局常量 ---
 Private Const TOP_BAR_H As Single = 36
-Private Const COL_COUNT As Long = 3
-Private Const BTN_W As Single = 72        ' 单个按钮舒适宽度（足以完整显示7个汉字+图标）
+Private Const MIN_COLS As Long = 1         ' 最小列数
+Private Const MAX_COLS As Long = 3         ' 最大列数上限（可按需改为 4）
+Private Const BTN_W As Single = 104        ' 单个按钮舒适宽度（足以完整显示6~7个汉字+图标）
 Private Const BTN_H As Single = 28         ' 按钮高度
 Private Const HDR_H As Single = 20         ' 分组标题高度
 Private Const MARGIN_X As Single = 8       ' 左右边距
 Private Const GAP_X As Single = 6          ' 按钮水平间距
 Private Const GAP_Y As Single = 6          ' 按钮垂直间距
 Private Const SCROLLBAR_W As Single = 16   ' 右侧滚动条预留宽度
-Private Const MIN_FRAME_H As Single = 200  ' 内容极少时的最小容器高度
-Private Const MAX_FRAME_H As Single = 900  ' 内容极多时的最大容器高度上限
+Private Const MIN_FRAME_H As Single = 130  ' 内容极少时的最小容器高度
+Private Const MAX_FRAME_H As Single = 520  ' 内容极多时的最大容器高度上限
 
 
 '==========================================================================
-' 窗体初始化：按按钮尺寸反推最佳宽度并动态创建全部控件
+' 窗体初始化：动态创建基础容器并触发首次智能自适应渲染
 '==========================================================================
 Private Sub UserForm_Initialize()
     Me.Caption = "CATIA 宏工具箱"
     Set mImportCache = New Collection
 
-    ' 1. 根据固定按钮宽度反推最佳容器与窗体总宽度
-    Dim contentW As Single
-    contentW = MARGIN_X * 2 + COL_COUNT * BTN_W + (COL_COUNT - 1) * GAP_X + SCROLLBAR_W
-    Dim borderW As Single
-    borderW = Me.Width - Me.InsideWidth
-    Me.Width = contentW + borderW
-
-    ' 2. 创建顶部固定栏容器
-    Dim topBar As MSForms.Frame
-    Set topBar = Me.Controls.Add("Forms.Frame.1", "fraTopBar", True)
-    With topBar
+    ' 1. 创建顶部固定栏容器
+    Set mTopBar = Me.Controls.Add("Forms.Frame.1", "fraTopBar", True)
+    With mTopBar
         .Left = 0
         .Top = 0
-        .Width = contentW
         .Height = TOP_BAR_H
         .BorderStyle = fmBorderStyleNone
     End With
 
-    ' 3. 搜索框（自动随顶部栏宽度舒展）
-    Set mTxtSearch = topBar.Controls.Add("Forms.TextBox.1", "txtSearch", True)
+    ' 2. 搜索框
+    Set mTxtSearch = mTopBar.Controls.Add("Forms.TextBox.1", "txtSearch", True)
     With mTxtSearch
         .Left = MARGIN_X
         .Top = 8
-        .Width = contentW - MARGIN_X - 200
         .Height = 20
         .ControlTipText = "输入关键字实时过滤：按钮名 / 模块名 / 分组 / 提示"
     End With
 
-    ' 4. Dev热加载开关（紧贴右侧对齐）
-    Set mChkDevMode = topBar.Controls.Add("Forms.CheckBox.1", "chkDevMode", True)
+    ' 3. Dev热加载开关
+    Set mChkDevMode = mTopBar.Controls.Add("Forms.CheckBox.1", "chkDevMode", True)
     With mChkDevMode
-        .Left = contentW - 86
         .Top = 8
-        .Width = 80
+        .Width = 78
         .Height = 20
         .Caption = "Dev热加载"
         .Value = True
     End With
 
-    ' 5. 主容器 Frame（无边框）
+    ' 4. 主容器 Frame（无边框）
     Set mFraMain = Me.Controls.Add("Forms.Frame.1", "fraMain", True)
     With mFraMain
         .Left = 0
         .Top = TOP_BAR_H
-        .Width = contentW
         .BorderStyle = fmBorderStyleNone
     End With
 
-    ' 6. 绑定顶部栏事件代理
+    ' 5. 绑定顶部栏事件代理
     Set mTopBarHandler = New Cls_TopBarHandler
     Set mTopBarHandler.txtSearch = mTxtSearch
     Set mTopBarHandler.chkDevMode = mChkDevMode
     Set mTopBarHandler.OnSearchChange = Me
     Set mTopBarHandler.OnDevModeToggle = Me
 
-    ' 7. 扫描宏（双轨：外部独立 .catvba + 纯文本 .bas/.cls）
+    ' 6. 扫描宏（双轨：外部独立 .catvba + 纯文本 .bas/.cls）
     Dim macroRoot As String
     macroRoot = Mod_VbaEnv.GetMacrosRootFolder()
     If Len(macroRoot) = 0 Then
@@ -105,10 +97,10 @@ Private Sub UserForm_Initialize()
         Set mAllMacros = Mod_Scanner.ScanLocalMacros(macroRoot)
     End If
 
-    ' 8. 首次自适应渲染
+    ' 7. 首次自适应渲染（同时自动计算最佳列数与宽高）
     RenderMacroGrid ""
 
-    ' 9. 自动聚焦搜索框
+    ' 8. 自动聚焦搜索框
     mTxtSearch.SetFocus
 End Sub
 
@@ -150,7 +142,61 @@ End Sub
 
 
 '==========================================================================
-' 核心渲染与高度自适应伸缩
+' 智能列数计算：统计当前过滤命中的分组中，单组最多包含多少个按钮（钳制在 1~3 列）
+'==========================================================================
+Private Function CalcOptimalColCount(ByVal groups As Collection, ByVal kw As String) As Long
+    If groups Is Nothing Or groups.Count = 0 Then
+        CalcOptimalColCount = 2 ' 空列表时保持中等舒适宽度以完整展示搜索框与提示语
+        Exit Function
+    End If
+
+    Dim maxInGroup As Long
+    maxInGroup = 0
+
+    Dim grpName As Variant
+    For Each grpName In groups
+        Dim cnt As Long
+        cnt = 0
+        Dim item As Cls_MacroItem
+        For Each item In mAllMacros
+            If item.IsEntryPoint And item.GroupName = CStr(grpName) And IsMatchKeyword(item, kw) Then
+                cnt = cnt + 1
+            End If
+        Next item
+        If cnt > maxInGroup Then maxInGroup = cnt
+    Next grpName
+
+    If maxInGroup < MIN_COLS Then maxInGroup = MIN_COLS
+    If maxInGroup > MAX_COLS Then maxInGroup = MAX_COLS
+    CalcOptimalColCount = maxInGroup
+End Function
+
+
+'==========================================================================
+' 动态同步整窗与顶部栏宽度（适配 1~3 列切换）
+'==========================================================================
+Private Sub ApplyResponsiveWidth(ByVal colCount As Long)
+    Dim contentW As Single
+    contentW = MARGIN_X * 2 + colCount * BTN_W + (colCount - 1) * GAP_X + SCROLLBAR_W
+
+    ' 保证顶部搜索框 + Dev热加载开关在 1 列窄窗体下也不重叠
+    Dim minTopW As Single
+    minTopW = MARGIN_X + 72 + 8 + 78 + MARGIN_X
+    If contentW < minTopW Then contentW = minTopW
+
+    Dim borderW As Single
+    borderW = Me.Width - Me.InsideWidth
+    Me.Width = contentW + borderW
+
+    mTopBar.Width = contentW
+    mChkDevMode.Left = contentW - 82
+    mTxtSearch.Width = mChkDevMode.Left - MARGIN_X - 6
+    mFraMain.Width = contentW
+End Sub
+
+
+'==========================================================================
+' 核心渲染与智能宽高自适应伸缩
 '==========================================================================
 Private Sub RenderMacroGrid(ByVal keyword As String)
     ' 1. 清空 fraMain 旧控件 + 旧处理器
@@ -163,13 +209,21 @@ Private Sub RenderMacroGrid(ByVal keyword As String)
     Next c
     On Error GoTo 0
 
-    ' 2. 收集过滤后命中的分组（去重）
+    ' 2. 收集过滤后命中的分组（去重）并计算最佳列数（1~3列）
     Dim groups As Collection
     Set groups = CollectFilteredGroups(keyword)
 
-    ' 3. 内部可用宽度（扣除滚动条预留位）
+    Dim activeCols As Long
+    activeCols = CalcOptimalColCount(groups, keyword)
+    ApplyResponsiveWidth activeCols
+
+    ' 3. 内部可用宽度（扣除滚动条预留位）与动态按钮实际宽度
     Dim innerW As Single
     innerW = mFraMain.Width - SCROLLBAR_W
+
+    ' 若 1 列模式下因顶部栏最小宽度略微撑宽，让单列按钮自动填满可用宽度，消除任何留白
+    Dim actualBtnW As Single
+    actualBtnW = (innerW - MARGIN_X * 2 - (activeCols - 1) * GAP_X) / activeCols
 
     ' 4. 流式布局
     Dim curY As Single
@@ -196,7 +250,7 @@ Private Sub RenderMacroGrid(ByVal keyword As String)
         curY = curY + HDR_H + 4
         btnIdx = btnIdx + 1
 
-        ' 4.2 按钮网格
+        ' 4.2 按钮网格（按动态列数 activeCols 排布）
         Dim colIdx As Long
         colIdx = 0
 
@@ -209,9 +263,9 @@ Private Sub RenderMacroGrid(ByVal keyword As String)
                 Set cmdBtn = mFraMain.Controls.Add("Forms.CommandButton.1", "cmdMacro_" & btnIdx, True)
 
                 With cmdBtn
-                    .Left = MARGIN_X + colIdx * (BTN_W + GAP_X)
+                    .Left = MARGIN_X + colIdx * (actualBtnW + GAP_X)
                     .Top = curY
-                    .Width = BTN_W
+                    .Width = actualBtnW
                     .Height = BTN_H
                     .Caption = IIf(item.IconPath <> "", " " & item.CaptionText, item.CaptionText)
                     .ControlTipText = IIf(item.TipText <> "", item.TipText, item.moduleName)
@@ -239,7 +293,7 @@ Private Sub RenderMacroGrid(ByVal keyword As String)
 
                 ' 4.4 列前进
                 colIdx = colIdx + 1
-                If colIdx >= COL_COUNT Then
+                If colIdx >= activeCols Then
                     colIdx = 0
                     curY = curY + BTN_H + GAP_Y
                 End If
@@ -257,15 +311,15 @@ Private Sub RenderMacroGrid(ByVal keyword As String)
         Dim lblEmpty As MSForms.Label
         Set lblEmpty = mFraMain.Controls.Add("Forms.Label.1", "lblEmpty", True)
         With lblEmpty
-            .Caption = "  未找到匹配的宏" & vbCrLf & "  请检查 Macros 目录或调整搜索关键字"
+            .Caption = "  未找到匹配的宏" & vbCrLf & "  请调整搜索关键字"
             .Left = MARGIN_X
-            .Top = 20
+            .Top = 18
             .Width = innerW - MARGIN_X * 2
-            .Height = 40
+            .Height = 36
             .ForeColor = RGB(150, 150, 150)
             .Font.Size = 9
         End With
-        curY = 70
+        curY = 64
     End If
 
     ' 6. 根据实际内容高度 curY 自动伸缩窗体与 Frame 高度
